@@ -15,7 +15,7 @@ from enum import Enum
 from packaging import version
 from transformers import PreTrainedModel
 from trl import SFTTrainer as HFSFTTrainer
-from typing import Dict, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from swift.infer_engine import InferClient, InferRequest, RequestConfig
 from swift.template import TemplateInputs
@@ -612,8 +612,9 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
                                          raw_inputs: Optional[list] = None):
         """Fetch teacher logprobs from external API service.
 
-        For multimodal data, uses /v1/chat/completions and aligns response logprobs
-        by resp_count (number of response tokens from local labels).
+        Multimodal: uses /v1/chat/completions. When teacher returns ``prompt_token_ids``, maps each
+        vLLM logprob row onto the student grid by overlapping token sequences (longest common suffix).
+        Legacy behaviour (tail heuristic) applies when overlap is insufficient or IDs are unavailable.
 
         Returns:
             Tuple of (teacher_logprobs, teacher_indices) tensors with shapes
@@ -623,7 +624,6 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         source = opsd_teacher_inputs if opsd_teacher_inputs is not None else encoded_inputs
         input_ids = source['input_ids']
         labels = source['labels']
-        batch_size, tea_seq_len = input_ids.shape
         topk = self.gkd_logits_topk
 
         # Build multimodal inputs if applicable
@@ -642,36 +642,20 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
                     item['messages'] = raw['messages']
                 mm_raw_inputs.append(item)
 
-        logprobs_raw, indices_raw, vllm_seq_lens = fetch_teacher_logprobs(
+        logprobs_raw, indices_raw, vllm_seq_lens, tea_prompt_ids_list = fetch_teacher_logprobs(
             self.teacher_model_server, input_ids.tolist(), topk=topk, mm_raw_inputs=mm_raw_inputs)
 
-        out_len = tea_seq_len - 1
-        if logprobs_raw.shape[1] == out_len:
-            # Text-only or lengths match: direct use
-            return logprobs_raw.to(input_ids.device), indices_raw.to(input_ids.device)
-
-        # Multimodal: vLLM seq lengths may differ from local encode. Align by resp_count:
-        # take the last resp_count logprobs from vLLM output and place them at the
-        # corresponding response positions in the local sequence grid.
-        device = input_ids.device
-        logprobs_out = torch.full((batch_size, out_len, topk), float('-inf'), dtype=torch.float32, device=device)
-        indices_out = torch.zeros((batch_size, out_len, topk), dtype=torch.long, device=device)
-        resp_mask = labels != -100
-        resp_counts = resp_mask.sum(dim=1).tolist()
-
-        for idx in range(batch_size):
-            vllm_out_len = vllm_seq_lens[idx] - 1
-            resp_count = resp_counts[idx]
-            n = min(resp_count, vllm_out_len, out_len)
-            if n <= 0:
-                continue
-            # logprobs[i] predicts token[i+1], so response ending at labels position
-            # resp_end aligns with logprobs position resp_end - 1.
-            dest_end = min(resp_mask[idx].nonzero()[-1].item(), out_len)
-            logprobs_out[idx, dest_end - n:dest_end] = logprobs_raw[idx, vllm_out_len - n:vllm_out_len].to(device)
-            indices_out[idx, dest_end - n:dest_end] = indices_raw[idx, vllm_out_len - n:vllm_out_len].to(device)
-
-        return logprobs_out, indices_out
+        attn = source.get('attention_mask')
+        return align_prompt_logprobs_to_student_grid(
+            logprobs_raw,
+            indices_raw,
+            vllm_seq_lens,
+            tea_prompt_ids_list,
+            input_ids,
+            labels,
+            attn,
+            mm_raw_inputs,
+        )
 
     def prediction_step(self, model, inputs, *args, **kwargs):
         # Prediction uses full messages
@@ -973,6 +957,17 @@ def _parse_prompt_logprobs(prompt_logprobs_list, topk):
     return lps, ixs
 
 
+def _longest_common_suffix_tokens(a: list, b: list) -> int:
+    """Length of longest common suffix (token-id lists). Empty suffix returns 0."""
+    max_l = min(len(a), len(b))
+    for l in range(max_l, -1, -1):
+        if l == 0:
+            return 0
+        if a[-l:] == b[-l:]:
+            return l
+    return 0
+
+
 def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_inputs=None):
     """Fetch top-k prompt logprobs from a vLLM-compatible server.
 
@@ -988,9 +983,12 @@ def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_i
             for multimodal chat completions. When provided, text-only path is skipped.
 
     Returns:
-        (logprobs, indices, vllm_seq_lens) tensors of shape [batch, max_seq_len - 1, topk].
-        For multimodal, max_seq_len is the max vLLM tokenized length across the batch.
-        vllm_seq_lens is the length of the vLLM tokenized sequence for each sample.
+        (logprobs, indices, vllm_seq_lens, prompt_token_ids_list).
+        Logprobs/indices tensors of shape [batch, max_out_len, topk] where max_out_len
+        aligns with `_parse_prompt_logprobs` (len(prompt_token_ids)-1 positions).
+        vllm_seq_lens is len(prompt_token_ids) per batch row.
+        prompt_token_ids_list: per-sample prompt token ids from the teacher (``None``
+        when the server omits them; suffix alignment falls back to a tail heuristic).
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1010,12 +1008,13 @@ def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_i
     model = teacher_model_server_model_name
 
     batch_size = len(input_ids)
-    # Per-sample results: (logprobs_list, indices_list, total_token_count)
+    # Per-sample: (logprobs_list, indices_list, prompt_token_ids, total_token_count)
     results = [None] * batch_size
     errors = {}
 
     def _fetch_one(idx):
         try:
+            prompt_tok_ids = None
             if mm_raw_inputs is not None and mm_raw_inputs[idx] is not None:
                 raw = mm_raw_inputs[idx]
                 infer_request = InferRequest(
@@ -1029,7 +1028,13 @@ def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_i
                 data = resp.json()
                 choice = data.get('choices', [{}])[0]
                 raw_lps = data.get('prompt_logprobs') or choice.get('prompt_logprobs', [])
-                token_count = len(data.get('prompt_token_ids') or choice.get('prompt_token_ids', raw_lps))
+                prompt_tok_ids = data.get('prompt_token_ids') or choice.get('prompt_token_ids')
+                if prompt_tok_ids:
+                    prompt_tok_ids = [int(t) for t in prompt_tok_ids]
+                    token_count = len(prompt_tok_ids)
+                else:
+                    prompt_tok_ids = None  # unknown teacher ids → caller uses heuristic alignment
+                    token_count = len(raw_lps) if raw_lps else 1
             else:
                 payload = {
                     'model': model,
@@ -1041,10 +1046,11 @@ def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_i
                 resp = session.post(f'{base_url}/v1/completions', json=payload, timeout=timeout)
                 resp.raise_for_status()
                 raw_lps = resp.json()['choices'][0].get('prompt_logprobs', [])
-                token_count = len(input_ids[idx])
+                prompt_tok_ids = [int(t) for t in input_ids[idx]]
+                token_count = len(prompt_tok_ids)
 
             lps, ixs = _parse_prompt_logprobs(raw_lps, topk)
-            results[idx] = (lps, ixs, token_count)
+            results[idx] = (lps, ixs, prompt_tok_ids, token_count)
         except Exception as e:
             errors[idx] = e
             logger.error(f'Failed to get teacher logprobs for sequence {idx}: {e}')
@@ -1062,10 +1068,173 @@ def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_i
     max_out_len = max(len(r[0]) for r in results)
     logprobs_out = torch.full((batch_size, max_out_len, topk), float('-inf'), dtype=torch.float32)
     indices_out = torch.zeros((batch_size, max_out_len, topk), dtype=torch.long)
-    for idx, (lps, ixs, _) in enumerate(results):
+    prompt_token_ids_list = []
+    for idx, (lps, ixs, pte, _) in enumerate(results):
         n = len(lps)
         logprobs_out[idx, :n] = torch.tensor(lps, dtype=torch.float32)
         indices_out[idx, :n] = torch.tensor(ixs, dtype=torch.long)
+        prompt_token_ids_list.append(pte)
 
-    vllm_seq_lens = [r[2] for r in results]
-    return logprobs_out, indices_out, vllm_seq_lens
+    vllm_seq_lens = [r[3] for r in results]
+    return logprobs_out, indices_out, vllm_seq_lens, prompt_token_ids_list
+
+
+def _scatter_teacher_suffix_one_idx(
+        idx: int,
+        logprobs_raw: torch.Tensor,
+        indices_raw: torch.Tensor,
+        tea_prompt_ids: Optional[List[int]],
+        stu_row: torch.Tensor,
+        lab_row: torch.Tensor,
+        attn_row: Optional[torch.Tensor],
+        out_len: int,
+        tea_lp_len: int,
+        logprobs_out: torch.Tensor,
+        indices_out: torch.Tensor,
+        device: torch.device,
+        fallback_heuristic: bool = True,
+) -> None:
+    """Map vLLM prompt-logprob rows onto local logits indices ``dest_row`` (predicting ``lab_row[cur]``)."""
+    if attn_row is not None:
+        eff = int(attn_row.long().sum().item())
+        stu_row = stu_row[:eff]
+        lab_row = lab_row[:eff]
+    stu_ids = stu_row.tolist()
+    labs = lab_row.tolist()
+    S_eff = len(stu_ids)
+    resp_mask = [y != -100 for y in labs]
+
+    def _fallback_tail():
+        resp_count = int(sum(1 for m in resp_mask if m))
+        if resp_count <= 0 or tea_lp_len <= 0:
+            return
+        nz = [i for i, m in enumerate(resp_mask) if m]
+        if not nz:
+            return
+        dest_end = min(nz[-1], out_len)
+        n = min(resp_count, tea_lp_len, out_len)
+        logprobs_out[idx, dest_end - n:dest_end] = logprobs_raw[idx, tea_lp_len - n:tea_lp_len].to(device)
+        indices_out[idx, dest_end - n:dest_end] = indices_raw[idx, tea_lp_len - n:tea_lp_len].to(device)
+
+    tea_ids = tea_prompt_ids or []
+    if len(tea_ids) < 2 or S_eff == 0:
+        if fallback_heuristic:
+            _fallback_tail()
+        return
+
+    m_suffix = _longest_common_suffix_tokens(tea_ids, stu_ids)
+    sup_positions = [i for i, y in enumerate(labs) if y != -100]
+    if not sup_positions or m_suffix <= 0:
+        if fallback_heuristic:
+            _fallback_tail()
+        return
+
+    T_len = len(tea_ids)
+    copied = 0
+    suffix_start_student = S_eff - m_suffix
+
+    for cur in sup_positions:
+        if cur >= S_eff or cur < suffix_start_student:
+            continue
+        tea_pos = cur + T_len - S_eff
+        if tea_pos < 1 or tea_pos >= T_len:
+            continue
+        tea_lp_row = tea_pos - 1
+        dest_row = cur - 1
+        if tea_lp_row < 0 or tea_lp_row >= tea_lp_len:
+            continue
+        if dest_row < 0 or dest_row >= out_len:
+            continue
+        logprobs_out[idx, dest_row] = logprobs_raw[idx, tea_lp_row].to(device)
+        indices_out[idx, dest_row] = indices_raw[idx, tea_lp_row].to(device)
+        copied += 1
+
+    if copied == 0 and fallback_heuristic:
+        logger.warning_once(
+            'GKD multimodal teacher logprobs: suffix alignment placed 0 rows; falling back to tail heuristic.')
+        _fallback_tail()
+
+
+def align_prompt_logprobs_to_student_grid(
+        logprobs_raw: torch.Tensor,
+        indices_raw: torch.Tensor,
+        vllm_seq_lens: List[int],
+        tea_prompt_ids_list: List[Optional[List[int]]],
+        input_ids: torch.Tensor,
+        labels: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        mm_raw_inputs: Optional[list],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Place teacher API logprobs on the student ``[B, seq_len-1, topk]`` grid (see :func:`fetch_teacher_logprobs`)."""
+    batch_size, tea_seq_len = input_ids.shape
+    topk = logprobs_raw.shape[-1]
+    out_len = tea_seq_len - 1
+    device = input_ids.device
+    attn = attention_mask
+
+    if logprobs_raw.shape[1] == out_len and mm_raw_inputs is None:
+        return logprobs_raw.to(device), indices_raw.to(device)
+
+    logprobs_out = torch.full((batch_size, out_len, topk), float('-inf'), dtype=torch.float32, device=device)
+    indices_out = torch.zeros((batch_size, out_len, topk), dtype=torch.long, device=device)
+    tea_lp_len = int(logprobs_raw.shape[1])
+
+    for idx in range(batch_size):
+        attn_row = attn[idx] if attn is not None else None
+        tea_ids_row = tea_prompt_ids_list[idx]
+        is_mm = mm_raw_inputs is not None
+
+        use_suffix = bool(tea_ids_row) and (is_mm or tea_lp_len != out_len)
+        if use_suffix:
+            _scatter_teacher_suffix_one_idx(
+                idx,
+                logprobs_raw,
+                indices_raw,
+                tea_ids_row,
+                input_ids[idx],
+                labels[idx],
+                attn_row,
+                out_len,
+                tea_lp_len,
+                logprobs_out,
+                indices_out,
+                device,
+                fallback_heuristic=True,
+            )
+            continue
+
+        if tea_lp_len == out_len and not is_mm:
+            logprobs_out[idx] = logprobs_raw[idx].to(device)
+            indices_out[idx] = indices_raw[idx].to(device)
+            continue
+
+        if tea_lp_len == out_len and is_mm:
+            _scatter_teacher_suffix_one_idx(
+                idx,
+                logprobs_raw,
+                indices_raw,
+                None,
+                input_ids[idx],
+                labels[idx],
+                attn_row,
+                out_len,
+                tea_lp_len,
+                logprobs_out,
+                indices_out,
+                device,
+                fallback_heuristic=True,
+            )
+            continue
+
+        vllm_out_len = min(vllm_seq_lens[idx] - 1 if vllm_seq_lens[idx] else tea_lp_len, tea_lp_len)
+        resp_mask = labels[idx] != -100
+        resp_count = int(resp_mask.sum().item())
+        n = min(resp_count, vllm_out_len, out_len)
+        if n <= 0:
+            continue
+        nz = resp_mask.nonzero()
+        dest_end = min(int(nz[-1].item()), out_len)
+        logprobs_out[idx, dest_end - n:dest_end] = logprobs_raw[idx, vllm_out_len - n:vllm_out_len].to(device)
+        indices_out[idx, dest_end - n:dest_end] = indices_raw[idx, vllm_out_len - n:vllm_out_len].to(device)
+
+    return logprobs_out, indices_out

@@ -339,7 +339,7 @@ class MegatronGKDTrainer(MegatronRolloutMixin, MegatronRLHFTrainer):
     def _compute_teacher_logits_from_api(self,
                                          encoded_batches: List[Dict],
                                          raw_batches: Optional[List[List[Dict]]] = None) -> None:
-        from swift.rlhf_trainers.gkd_trainer import fetch_teacher_logprobs
+        from swift.rlhf_trainers.gkd_trainer import align_prompt_logprobs_to_student_grid, fetch_teacher_logprobs
         topk = self.gkd_logits_topk
         rollout_group = self._get_rollout_group()
         rollout_rank = torch.distributed.get_rank(group=rollout_group)
@@ -351,7 +351,6 @@ class MegatronGKDTrainer(MegatronRolloutMixin, MegatronRLHFTrainer):
             input_ids = source['input_ids']
             labels = source['labels']
             batch_size, seq_len = input_ids.shape
-            out_len = seq_len - 1
             device = input_ids.device
 
             if rollout_rank == 0:
@@ -370,28 +369,19 @@ class MegatronGKDTrainer(MegatronRolloutMixin, MegatronRLHFTrainer):
                                 item['messages'] = raw['messages']
                             mm_raw_inputs.append(item)
 
-                logprobs_raw, indices_raw, vllm_seq_lens = fetch_teacher_logprobs(
+                logprobs_raw, indices_raw, vllm_seq_lens, tea_prompt_ids_list = fetch_teacher_logprobs(
                     self.teacher_model_server, input_ids.tolist(), topk=topk, mm_raw_inputs=mm_raw_inputs)
-
-                if logprobs_raw.shape[1] == out_len:
-                    teacher_logprobs = logprobs_raw.to(device)
-                    teacher_indices = indices_raw.to(device)
-                else:
-                    teacher_logprobs = torch.full((batch_size, out_len, topk),
-                                                  float('-inf'),
-                                                  dtype=torch.float32,
-                                                  device=device)
-                    teacher_indices = torch.zeros(batch_size, out_len, topk, dtype=torch.long, device=device)
-                    resp_mask = labels != -100
-                    resp_counts = resp_mask.sum(dim=1).tolist()
-                    for idx in range(batch_size):
-                        vllm_out_len = vllm_seq_lens[idx] - 1
-                        n = min(resp_counts[idx], vllm_out_len, out_len)
-                        if n <= 0:
-                            continue
-                        dest_end = min(resp_mask[idx].nonzero()[-1].item(), out_len)
-                        teacher_logprobs[idx, dest_end - n:dest_end] = logprobs_raw[idx, vllm_out_len - n:vllm_out_len]
-                        teacher_indices[idx, dest_end - n:dest_end] = indices_raw[idx, vllm_out_len - n:vllm_out_len]
+                attn = source.get('attention_mask')
+                teacher_logprobs, teacher_indices = align_prompt_logprobs_to_student_grid(
+                    logprobs_raw,
+                    indices_raw,
+                    vllm_seq_lens,
+                    tea_prompt_ids_list,
+                    input_ids,
+                    labels,
+                    attn,
+                    mm_raw_inputs,
+                )
                 # Pad from [B, seq_len-1, topk] to [B, seq_len, topk] to match student logits shape
                 teacher_logprobs = F.pad(teacher_logprobs, (0, 0, 0, 1), value=float('-inf'))
                 teacher_indices = F.pad(teacher_indices, (0, 0, 0, 1), value=0)
