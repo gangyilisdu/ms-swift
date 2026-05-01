@@ -54,6 +54,12 @@ class RLHFMegatronArgumentsMixin:
             'URL of the teacher model server (e.g., http://localhost:8000). '
             'When set, teacher logprobs are fetched via API instead of loading a local model.'
         })
+    teacher_model_server_api_key: Optional[str] = field(
+        default=None,
+        metadata={
+            'help':
+            'Bearer token for the teacher HTTP server. If unset, uses SWIFT_TEACHER_API_KEY or OPENAI_API_KEY.'
+        })
     gkd_logits_topk: Optional[int] = None
     lmbda: float = 0.5  # On-policy probability: with prob lmbda, use student-generated responses
     seq_kd: bool = False  # Sequential KD: use teacher-generated responses when not on-policy

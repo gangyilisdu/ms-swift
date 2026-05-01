@@ -84,6 +84,7 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
         self.vllm_client = kwargs.pop('vllm_client', None)
         self.gkd_logits_topk = kwargs.pop('gkd_logits_topk', None)
         teacher_model_server = kwargs.pop('teacher_model_server', None)
+        self.teacher_model_server_api_key = kwargs.pop('teacher_model_server_api_key', None)
 
         # Self-distillation: reuse base model as teacher via disable_adapter().
         teacher_use_disable_adapter = kwargs.pop('teacher_use_disable_adapter', False)
@@ -643,7 +644,12 @@ class GKDTrainer(RolloutTrainerMixin, SwiftMixin, HFGKDTrainer):
                 mm_raw_inputs.append(item)
 
         logprobs_raw, indices_raw, vllm_seq_lens, tea_prompt_ids_list = fetch_teacher_logprobs(
-            self.teacher_model_server, input_ids.tolist(), topk=topk, mm_raw_inputs=mm_raw_inputs)
+            self.teacher_model_server,
+            input_ids.tolist(),
+            topk=topk,
+            mm_raw_inputs=mm_raw_inputs,
+            api_key=self.teacher_model_server_api_key,
+        )
 
         attn = source.get('attention_mask')
         return align_prompt_logprobs_to_student_grid(
@@ -968,7 +974,22 @@ def _longest_common_suffix_tokens(a: list, b: list) -> int:
     return 0
 
 
-def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_inputs=None):
+def _teacher_api_auth_headers(api_key: Optional[str] = None) -> Dict[str, str]:
+    """OpenAI-compatible ``Authorization: Bearer …`` headers for teacher HTTP calls."""
+    key = api_key
+    if key is None or (isinstance(key, str) and not key.strip()):
+        key = os.environ.get('SWIFT_TEACHER_API_KEY') or os.environ.get('OPENAI_API_KEY')
+    if not key:
+        return {}
+    return {'Authorization': f'Bearer {key.strip()}'}
+
+
+def fetch_teacher_logprobs(base_url,
+                           input_ids,
+                           topk=20,
+                           timeout=300.0,
+                           mm_raw_inputs=None,
+                           api_key: Optional[str] = None):
     """Fetch top-k prompt logprobs from a vLLM-compatible server.
 
     Text-only: uses /v1/completions with token IDs.
@@ -981,6 +1002,8 @@ def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_i
         timeout: Request timeout in seconds.
         mm_raw_inputs: Optional list of dicts with 'messages' and media keys
             for multimodal chat completions. When provided, text-only path is skipped.
+        api_key: Bearer token for the server; if unset/empty, uses ``SWIFT_TEACHER_API_KEY``
+            or ``OPENAI_API_KEY``.
 
     Returns:
         (logprobs, indices, vllm_seq_lens, prompt_token_ids_list).
@@ -998,10 +1021,12 @@ def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_i
     session = _teacher_session
 
     base_url = base_url.rstrip('/')
+    auth_headers = _teacher_api_auth_headers(api_key)
+
     global teacher_model_server_model_name
     if teacher_model_server_model_name is None:
         try:
-            resp = session.get(f'{base_url}/v1/models', timeout=10)
+            resp = session.get(f'{base_url}/v1/models', timeout=10, headers=auth_headers)
             teacher_model_server_model_name = resp.json()['data'][0]['id'] if resp.ok else 'default'
         except Exception:
             teacher_model_server_model_name = 'default'
@@ -1022,8 +1047,13 @@ def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_i
                        for k in ('messages', 'images', 'audios', 'videos') if k in raw})
                 payload = InferClient._prepare_request_data(model, infer_request,
                                                             RequestConfig(max_tokens=1, temperature=0))
-                payload.update(prompt_logprobs=topk, add_generation_prompt=False, return_token_ids=True)
-                resp = session.post(f'{base_url}/v1/chat/completions', json=payload, timeout=timeout)
+                # vLLM OpenAI-compatible chat: prompt logprobs + full prompt token ids for alignment.
+                payload.update(
+                    prompt_logprobs=topk,
+                    add_generation_prompt=False,
+                    return_token_ids=True,
+                )
+                resp = session.post(f'{base_url}/v1/chat/completions', json=payload, timeout=timeout, headers=auth_headers)
                 resp.raise_for_status()
                 data = resp.json()
                 choice = data.get('choices', [{}])[0]
@@ -1041,9 +1071,9 @@ def fetch_teacher_logprobs(base_url, input_ids, topk=20, timeout=300.0, mm_raw_i
                     'prompt': input_ids[idx],
                     'max_tokens': 1,
                     'temperature': 0,
-                    'prompt_logprobs': topk
+                    'prompt_logprobs': topk,
                 }
-                resp = session.post(f'{base_url}/v1/completions', json=payload, timeout=timeout)
+                resp = session.post(f'{base_url}/v1/completions', json=payload, timeout=timeout, headers=auth_headers)
                 resp.raise_for_status()
                 raw_lps = resp.json()['choices'][0].get('prompt_logprobs', [])
                 prompt_tok_ids = [int(t) for t in input_ids[idx]]

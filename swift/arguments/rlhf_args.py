@@ -63,6 +63,8 @@ class TeacherModelArguments:
             When set, the teacher logprobs will be fetched from the external API service (e.g., swift deploy, vLLM)
             instead of loading a local teacher model. This enables using larger teacher models or services hosted
             remotely. When this is set, `teacher_model` is not required. Defaults to None.
+        teacher_model_server_api_key (Optional[str]): Bearer token for that HTTP server when it requires auth.
+            If omitted, reads ``SWIFT_TEACHER_API_KEY`` or ``OPENAI_API_KEY``. Defaults to None.
     """
     teacher_model: Optional[str] = None
     teacher_adapters: List[str] = field(default_factory=list)
@@ -82,6 +84,13 @@ class TeacherModelArguments:
             'help':
             'URL of the teacher model server (e.g., http://localhost:8000). '
             'When set, teacher logprobs are fetched via API instead of loading a local model.'
+        })
+    teacher_model_server_api_key: Optional[str] = field(
+        default=None,
+        metadata={
+            'help':
+            'Bearer token for the teacher HTTP server when `teacher_model_server` requires auth. '
+            'If unset, uses env `SWIFT_TEACHER_API_KEY` or `OPENAI_API_KEY`.'
         })
 
 

@@ -46,6 +46,7 @@ class MegatronGKDTrainer(MegatronRolloutMixin, MegatronRLHFTrainer):
         self.seq_kd = args.seq_kd  # Sequential KD: use teacher-generated responses
         self.offload_teacher_model = args.offload_teacher_model  # Offload teacher to CPU
         self.teacher_model_server = getattr(args, 'teacher_model_server', None)
+        self.teacher_model_server_api_key = getattr(args, 'teacher_model_server_api_key', None)
         self.use_teacher_api = self.teacher_model_server is not None
         self._is_self_distillation = (args.teacher_model is None and self.teacher_model_server is None)
         self._teacher_use_disable_adapter = getattr(args, '_teacher_use_disable_adapter', False)
@@ -370,7 +371,12 @@ class MegatronGKDTrainer(MegatronRolloutMixin, MegatronRLHFTrainer):
                             mm_raw_inputs.append(item)
 
                 logprobs_raw, indices_raw, vllm_seq_lens, tea_prompt_ids_list = fetch_teacher_logprobs(
-                    self.teacher_model_server, input_ids.tolist(), topk=topk, mm_raw_inputs=mm_raw_inputs)
+                    self.teacher_model_server,
+                    input_ids.tolist(),
+                    topk=topk,
+                    mm_raw_inputs=mm_raw_inputs,
+                    api_key=self.teacher_model_server_api_key,
+                )
                 attn = source.get('attention_mask')
                 teacher_logprobs, teacher_indices = align_prompt_logprobs_to_student_grid(
                     logprobs_raw,
